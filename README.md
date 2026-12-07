@@ -115,6 +115,7 @@ npm install -g @bash0816/opencode-termux
 
 On first run, the official OpenCode binary will be downloaded from npm and patched
 for this device. Subsequent runs reuse the cached, verified installation.
+Setup reports download progress on stderr and stops a download after 120 seconds without data.
 
 初回起動時に npm から公式 OpenCode バイナリがダウンロードされ、このデバイス向けに
 パッチが適用されます。以降の起動ではキャッシュ済みの検証済みインストールを再利用します。
