@@ -50,25 +50,68 @@ function holdTarball(io, bytes, total) {
 // Minimal terminal model: CR returns to column 0, LF starts the next row, and
 // printable characters overwrite cells. A character written in the last column
 // leaves the cursor pending, so the next printable character wraps. The width is
-// read at write time, so a width change applies to the next write. Earlier rows
-// are not reflowed on resize.
+// read at write time. A shrinking resize reflows the display at once, as a real
+// terminal does: rows joined by a soft wrap form one logical line, each logical
+// line is re-wrapped at the new width, and the cursor moves to the end of the last
+// row of its own logical line. A grow does not reflow.
 function makeTerminal(getColumns) {
   const rows = [[]];
+  const soft = new Set(); // rows whose end wrapped into the next row
   let row = 0;
   let col = 0;
   let pendingWrap = false;
-  const newRow = () => { row += 1; col = 0; pendingWrap = false; rows[row] = rows[row] ?? []; };
+  let cols = getColumns();
+  const newRow = (wrapped) => {
+    if (wrapped) soft.add(row);
+    row += 1; col = 0; pendingWrap = false; rows[row] = rows[row] ?? [];
+  };
+  const reflow = (width) => {
+    const logical = [];
+    let first = 0;
+    for (let r = 0; r < rows.length; r += 1) {
+      if (!soft.has(r)) { logical.push([first, r]); first = r + 1; }
+    }
+    const newRows = [];
+    const newSoft = new Set();
+    let cursor = null;
+    for (const [start, end] of logical) {
+      const cells = [];
+      for (let r = start; r <= end; r += 1) cells.push(...Array.from(rows[r], (c) => c ?? ' '));
+      const chunks = [];
+      for (let i = 0; i < cells.length; i += width) chunks.push(cells.slice(i, i + width));
+      if (chunks.length === 0) chunks.push([]);
+      chunks.forEach((chunk, k) => {
+        newRows.push(chunk);
+        if (k < chunks.length - 1) newSoft.add(newRows.length - 1);
+      });
+      if (row >= start && row <= end) {
+        const last = chunks.at(-1);
+        const lastIndex = newRows.length - 1;
+        cursor = last.length >= width
+          ? { row: lastIndex, col: width - 1, pending: true }
+          : { row: lastIndex, col: last.length, pending: false };
+      }
+    }
+    rows.splice(0, rows.length, ...newRows);
+    soft.clear();
+    for (const r of newSoft) soft.add(r);
+    row = cursor.row; col = cursor.col; pendingWrap = cursor.pending;
+  };
   return {
     write(text) {
       for (const ch of text) {
         if (ch === '\r') { col = 0; pendingWrap = false; }
-        else if (ch === '\n') newRow();
+        else if (ch === '\n') newRow(false);
         else {
-          if (pendingWrap) newRow();
+          if (pendingWrap) newRow(true);
           rows[row][col] = ch;
           if (col + 1 >= getColumns()) pendingWrap = true; else col += 1;
         }
       }
+    },
+    resize(width) {
+      if (width < cols) reflow(width);
+      cols = width;
     },
     lines() { return rows.map((cells) => Array.from(cells, (c) => c ?? ' ').join('').trimEnd()); },
   };
@@ -115,7 +158,7 @@ function makeIo({ failTar = false, isTTY = false, columns = 80 } = {}) {
     verifyLocal: () => {},
     swapCurrent: () => calls.push('swap'),
   };
-  return { io, output, calls, timers, terminal, setColumns: (value) => { width = value; } };
+  return { io, output, calls, timers, terminal, setColumns: (value) => { width = value; terminal.resize(value); } };
 }
 
 test('notifies before ensure and ticks each fetch stage on stderr with progress', async () => {
@@ -326,31 +369,57 @@ test('compact TTY ticker keeps idle seconds visible and updating at 30 and 40 co
   }
 });
 
-test('shrinking from 80 to 30 columns leaves no leftover characters on the final line', async () => {
-  fs.rmSync(CACHE_DIR, { recursive: true, force: true });
-  const restore = useClock();
-  try {
-    const { io, terminal, timers, setColumns } = makeIo({ isTTY: true, columns: 80 });
-    const releaseTar = holdTarball(io, 42, 100);
-    const pending = setup('test-version', io);
-    await new Promise((resolve) => setImmediate(resolve));
-    tick(timers);
-    setColumns(30);
-    clock.now += 5_000_000;
-    tick(timers);
-    clock.now += 10_000_000;
-    tick(timers);
-    // At 30 columns the elapsed field does not fit next to the idle field, so only the
-    // idle field remains. The assertion checks the row is exactly one compact line.
-    assert.match(lastRow(terminal), /^Download 42% idle 15000s( 15000s)?$/);
-    assert.ok(lastRow(terminal).length <= 29);
-    releaseTar();
-    await pending;
-    assert.equal(lastRow(terminal), 'OpenCode test-version is ready');
-  } finally {
-    restore();
-  }
-});
+function displayedLines(terminal) {
+  const lines = terminal.lines();
+  while (lines.length > 0 && lines.at(-1) === '') lines.pop();
+  return lines;
+}
+
+// widths[0] is the starting width; each later width is a shrink applied after the
+// previous one. After each shrink the terminal reflows, the old display is snapshotted,
+// and five ticks follow. Every tick must add exactly one new line below the old display,
+// keep the old rows unchanged, and leave the final line as a clean compact progress row.
+function runShrinkChain(widths) {
+  return async () => {
+    fs.rmSync(CACHE_DIR, { recursive: true, force: true });
+    const restore = useClock();
+    try {
+      const { io, terminal, timers, setColumns } = makeIo({ isTTY: true, columns: widths[0] });
+      const releaseTar = holdTarball(io, 42, 100);
+      const pending = setup('test-version', io);
+      await new Promise((resolve) => setImmediate(resolve));
+      tick(timers);
+      for (const width of widths.slice(1)) {
+        setColumns(width);
+        const old = displayedLines(terminal);
+        for (let step = 1; step <= 5; step += 1) {
+          clock.now += 1_000_000;
+          tick(timers);
+          const lines = displayedLines(terminal);
+          const where = `width=${width} step=${step}`;
+          assert.equal(lines.length, old.length + 1, `line count grew wrongly; ${where}`);
+          assert.deepEqual(lines.slice(0, old.length), old, `old display altered; ${where}`);
+          const last = lastRow(terminal);
+          assert.match(last, /^Download 42% idle \d+s( \d+s)?$/, where);
+          assert.ok(last.length <= width, `leftover or overflow; ${where}: ${JSON.stringify(last)}`);
+        }
+      }
+      releaseTar();
+      await pending;
+      // The final message wraps onto several rows at narrow widths. Rejoin the rows it
+      // occupies. The terminal model trims spaces at wrap points, so compare without whitespace.
+      const finalMessage = 'OpenCode test-version is ready';
+      const finalRows = displayedLines(terminal).slice(-Math.ceil(finalMessage.length / widths.at(-1)));
+      assert.equal(finalRows.join('').replace(/\s/g, ''), finalMessage.replace(/\s/g, ''));
+    } finally {
+      restore();
+    }
+  };
+}
+
+test('shrinking from 80 to 30 columns starts the next progress update on a new line and overwrites it in place', runShrinkChain([80, 30]));
+
+test('shrinking from 80 to 30 to 25 columns keeps the same rules at each step', runShrinkChain([80, 30, 25]));
 
 test('growing from 30 to 80 columns shows the full text on the next update', async () => {
   fs.rmSync(CACHE_DIR, { recursive: true, force: true });
