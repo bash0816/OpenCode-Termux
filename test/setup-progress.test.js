@@ -25,14 +25,70 @@ function fakeTimers() {
   };
 }
 
-function makeIo({ failTar = false, isTTY = false } = {}) {
+const clock = { now: 1_700_000_000_000 };
+
+function useClock() {
+  const real = Date.now;
+  Date.now = () => clock.now;
+  return () => { Date.now = real; };
+}
+
+function tick(timers) {
+  for (const timer of timers.callbacks.values()) timer.fn();
+}
+
+// The tarball stage reports (bytes, total) once, then never delivers more data.
+function holdTarball(io, bytes, total) {
+  let release;
+  io.fetchWithIntegrity = (_url, _integrity, opts) => {
+    opts.onProgress(bytes, total);
+    return new Promise((resolve) => { release = () => resolve(Buffer.from('fake tar')); });
+  };
+  return () => release();
+}
+
+// Minimal terminal model: CR returns to column 0, LF starts the next row, and
+// printable characters overwrite cells. A character written in the last column
+// leaves the cursor pending, so the next printable character wraps. The width is
+// read at write time, so a width change applies to the next write. Earlier rows
+// are not reflowed on resize.
+function makeTerminal(getColumns) {
+  const rows = [[]];
+  let row = 0;
+  let col = 0;
+  let pendingWrap = false;
+  const newRow = () => { row += 1; col = 0; pendingWrap = false; rows[row] = rows[row] ?? []; };
+  return {
+    write(text) {
+      for (const ch of text) {
+        if (ch === '\r') { col = 0; pendingWrap = false; }
+        else if (ch === '\n') newRow();
+        else {
+          if (pendingWrap) newRow();
+          rows[row][col] = ch;
+          if (col + 1 >= getColumns()) pendingWrap = true; else col += 1;
+        }
+      }
+    },
+    lines() { return rows.map((cells) => Array.from(cells, (c) => c ?? ' ').join('').trimEnd()); },
+  };
+}
+
+function lastRow(terminal) {
+  return terminal.lines().filter((line) => line.length > 0).at(-1) ?? '';
+}
+
+function makeIo({ failTar = false, isTTY = false, columns = 80 } = {}) {
   const output = [];
   const calls = [];
   const timers = fakeTimers();
+  let width = columns;
+  const terminal = makeTerminal(() => width);
   const io = {
-    write: (text) => output.push(text),
+    write: (text) => { output.push(text); terminal.write(text); },
     isTTY,
     timers,
+    getColumns: () => width,
     resolveValidCurrent: () => null,
     ensurePrerequisites: async () => calls.push('ensure'),
     fetchPackageMetadata: async (version, opts) => {
@@ -59,7 +115,7 @@ function makeIo({ failTar = false, isTTY = false } = {}) {
     verifyLocal: () => {},
     swapCurrent: () => calls.push('swap'),
   };
-  return { io, output, calls, timers };
+  return { io, output, calls, timers, terminal, setColumns: (value) => { width = value; } };
 }
 
 test('notifies before ensure and ticks each fetch stage on stderr with progress', async () => {
@@ -69,9 +125,9 @@ test('notifies before ensure and ticks each fetch stage on stderr with progress'
   assert.deepEqual(calls, ['ensure', 'metadata', 'tarball', 'swap']);
   assert.match(output[0], /needed once per version/);
   assert.ok(output.findIndex((s) => s.includes('Fetching package information')) > 0);
-  assert.ok(output.some((s) => s.includes('12 of 100 bytes received (12%)')));
+  assert.ok(output.some((s) => /Info 12% idle \d+s/.test(s)));
   assert.ok(output.some((s) => s.includes('Downloading')));
-  assert.ok(output.some((s) => s.includes('42 bytes received; total size unknown')));
+  assert.ok(output.some((s) => /Download 42B idle \d+s/.test(s)));
   assert.ok(output.some((s) => s.includes('received 42 bytes')));
   assert.ok(output.at(-1).includes('is ready'));
   assert.ok(output.filter((s) => s.startsWith('\r')).length >= 4);
@@ -100,7 +156,7 @@ test('ticker continues while metadata and tarball deliver no data on TTY and non
     const timer = [...timers.callbacks.values()][0];
     assert.equal(timer.ms, isTTY ? 1000 : 30000);
     timer.fn();
-    assert.ok(output.some((line) => line.includes('no data for 0s')));
+    assert.ok(output.some((line) => (isTTY ? /Info 0B idle 0s/ : /no data for 0s/).test(line)));
     release({ dist: { tarball: 'https://example.invalid/pkg.tgz', integrity: 'unused' } });
     await pending;
 
@@ -112,7 +168,7 @@ test('ticker continues while metadata and tarball deliver no data on TTY and non
     await new Promise((resolve) => setImmediate(resolve));
     const tarTimer = [...second.timers.callbacks.values()][0];
     tarTimer.fn();
-    assert.ok(second.output.some((line) => line.includes('Downloading:')));
+    assert.ok(second.output.some((line) => (isTTY ? /Download 0B idle 0s/ : /Downloading: 0s; 0 bytes received/).test(line)));
     releaseTar(Buffer.from('fake tar'));
     await secondPending;
     assert.equal(second.timers.callbacks.size, 0);
@@ -218,4 +274,114 @@ test('download failure cleans tmp and dst, launcher explains retry, and same HOM
   const retry = makeIo();
   await setup('test-version', retry.io);
   assert.ok(retry.output.at(-1).includes('is ready'));
+});
+
+test('TTY ticker fits every width for known and unknown totals', async () => {
+  for (const width of [30, 40, 80, 200]) {
+    for (const total of [100, null]) {
+      fs.rmSync(CACHE_DIR, { recursive: true, force: true });
+      const restore = useClock();
+      try {
+        const { io, terminal, timers } = makeIo({ isTTY: true, columns: width });
+        const releaseTar = holdTarball(io, 42, total);
+        const pending = setup('test-version', io);
+        await new Promise((resolve) => setImmediate(resolve));
+        clock.now += 1000;
+        tick(timers);
+        const row = lastRow(terminal);
+        const label = `width=${width} total=${total} row=${JSON.stringify(row)}`;
+        assert.ok(row.length <= width - 1, label);
+        assert.ok(row.includes('42'), label);
+        if (width <= 40) assert.match(row, /idle \d+s/, label);
+        releaseTar();
+        await pending;
+        assert.equal(timers.callbacks.size, 0);
+      } finally {
+        restore();
+      }
+    }
+  }
+});
+
+test('compact TTY ticker keeps idle seconds visible and updating at 30 and 40 columns', async () => {
+  for (const width of [30, 40]) {
+    fs.rmSync(CACHE_DIR, { recursive: true, force: true });
+    const restore = useClock();
+    try {
+      const { io, terminal, timers } = makeIo({ isTTY: true, columns: width });
+      const releaseTar = holdTarball(io, 42, null);
+      const pending = setup('test-version', io);
+      await new Promise((resolve) => setImmediate(resolve));
+      clock.now += 5000;
+      tick(timers);
+      assert.match(lastRow(terminal), /idle 5s/, `width=${width}`);
+      clock.now += 25000;
+      tick(timers);
+      assert.match(lastRow(terminal), /idle 30s/, `width=${width}`);
+      releaseTar();
+      await pending;
+    } finally {
+      restore();
+    }
+  }
+});
+
+test('shrinking from 80 to 30 columns leaves no leftover characters on the final line', async () => {
+  fs.rmSync(CACHE_DIR, { recursive: true, force: true });
+  const restore = useClock();
+  try {
+    const { io, terminal, timers, setColumns } = makeIo({ isTTY: true, columns: 80 });
+    const releaseTar = holdTarball(io, 42, 100);
+    const pending = setup('test-version', io);
+    await new Promise((resolve) => setImmediate(resolve));
+    tick(timers);
+    setColumns(30);
+    clock.now += 5_000_000;
+    tick(timers);
+    clock.now += 10_000_000;
+    tick(timers);
+    // At 30 columns the elapsed field does not fit next to the idle field, so only the
+    // idle field remains. The assertion checks the row is exactly one compact line.
+    assert.match(lastRow(terminal), /^Download 42% idle 15000s( 15000s)?$/);
+    assert.ok(lastRow(terminal).length <= 29);
+    releaseTar();
+    await pending;
+    assert.equal(lastRow(terminal), 'OpenCode test-version is ready');
+  } finally {
+    restore();
+  }
+});
+
+test('growing from 30 to 80 columns shows the full text on the next update', async () => {
+  fs.rmSync(CACHE_DIR, { recursive: true, force: true });
+  const { io, terminal, timers, setColumns } = makeIo({ isTTY: true, columns: 30 });
+  const releaseTar = holdTarball(io, 42, 100);
+  const pending = setup('test-version', io);
+  await new Promise((resolve) => setImmediate(resolve));
+  tick(timers);
+  assert.match(lastRow(terminal), /idle \d+s/);
+  setColumns(80);
+  tick(timers);
+  assert.ok(lastRow(terminal).includes('42 of 100 bytes received (42%)'), lastRow(terminal));
+  releaseTar();
+  await pending;
+  assert.equal(lastRow(terminal), 'OpenCode test-version is ready');
+});
+
+test('download failure at 30 columns ends with the failure line and never prints ready', async () => {
+  fs.rmSync(CACHE_DIR, { recursive: true, force: true });
+  const { io, terminal, timers } = makeIo({ isTTY: true, columns: 30, failTar: true });
+  await assert.rejects(setup('test-version', io), /download failed/);
+  assert.equal(lastRow(terminal), 'Downloading: received 42 bytes');
+  assert.ok(terminal.lines().every((line) => !line.includes('is ready')));
+  assert.equal(timers.callbacks.size, 0);
+});
+
+test('non-TTY output at 30 columns contains no carriage returns', async () => {
+  fs.rmSync(CACHE_DIR, { recursive: true, force: true });
+  const { io, output } = makeIo({ isTTY: false, columns: 30 });
+  await setup('test-version', io);
+  assert.ok(output.length > 0);
+  assert.ok(output.every((s) => !s.includes('\r')));
+  assert.ok(output.at(-1).includes('is ready'));
 });
