@@ -1,4 +1,15 @@
-## 2.4.4 — 2026-12-07 ✅ Current \/ 現行版
+## 2.5.1 — 2026-12-12 ✅ Current \/ 現行版
+
+OpenCode CLI (@opencode/cli-linux-arm64) v2.5.1 対応。Termux 実機検証済み。
+OpenCode CLI v2.5.1 support. Verified on Termux (Android ARM64).
+
+```sh
+npm install -g @bash0816/opencode-termux
+```
+
+---
+
+## 2.4.4 — 2026-12-07 ✅
 
 OpenCode CLI (@opencode/cli-linux-arm64) v2.4.4 対応。Termux 実機検証済み。
 OpenCode CLI v2.4.4 support. Verified on Termux (Android ARM64).
