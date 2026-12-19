@@ -1,11 +1,11 @@
 {
-  "version": "2.6.3",
-  "download_url": "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.6.3.tgz",
-  "sha256_tar": "03a7c31ef7397c85e714084415d1df665bb6b87ce97cc77232184f5d69e6e33b",
-  "integrity": "sha512-ObRYCdjD93fJYO51qOqPdOs621i1m9nHqDdJT6fONqtzhGz77JQmIEjkHB6dypQj2YL9Fcnnf5pRBtFZKIusPQ==",
+  "version": "2.6.4",
+  "download_url": "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.6.4.tgz",
+  "sha256_tar": "d5cb84272523a55a774b8bdf9e79aa2a165b3543c9d6da287cfd4ae332188b90",
+  "integrity": "sha512-gczTqSyEcYVUOcY/GaDTH8p5s7sYrRCyiUMyShKNMKAyRnoWQ0QHGxXM3RG/126NmY6NyKlTtW9aksWbeIQZMA==",
   "patchelf_verified": true,
   "source_repo": "anomalyco/opencode",
   "upstream_package": "@opencode/cli-linux-arm64",
-  "detected_date": "2026-12-18",
+  "detected_date": "2026-12-19",
   "status": "pending_device_verification"
 }
